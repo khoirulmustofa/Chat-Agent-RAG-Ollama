@@ -1,0 +1,119 @@
+# ==========================================
+# IMPORT LIBRARY (LENGKAP)
+# ==========================================
+from langchain_community.llms import Ollama
+from langchain_community.document_loaders import (
+    DirectoryLoader, 
+    PyPDFLoader, 
+    Docx2txtLoader, 
+    UnstructuredExcelLoader,
+    CSVLoader # <-- Tambahkan ini
+)
+from langchain_community.vectorstores import Chroma
+from langchain_community.embeddings import OllamaEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnablePassthrough
+from langchain_core.output_parsers import StrOutputParser
+import os
+import sys
+
+# ==========================================
+# KONFIGURASI OLLAMA
+# ==========================================
+OLLAMA_URL = "http://192.168.99.251:11434"
+LLM_MODEL = "llama3.1:8b" 
+
+print(f"⏳ Menghubungkan ke Ollama...")
+llm = Ollama(model=LLM_MODEL, base_url=OLLAMA_URL)
+embeddings = OllamaEmbeddings(model="nomic-embed-text", base_url=OLLAMA_URL)
+
+# ==========================================
+# MEMBACA SEMUA FILE (TERMASUK CSV)
+# ==========================================
+if not os.path.exists("./data"):
+    print("❌ Folder './data' tidak ditemukan. Buat folder tersebut dulu!")
+    sys.exit()
+
+print("📂 Memindai folder 'data' untuk PDF, Docx, Excel, dan CSV...")
+
+# Pemetaan Loader berdasarkan ekstensi
+loaders = {
+    ".pdf": PyPDFLoader,
+    ".docx": Docx2txtLoader,
+    ".xlsx": UnstructuredExcelLoader,
+    ".xls": UnstructuredExcelLoader,
+    ".csv": CSVLoader, # <-- Support CSV ditambahkan di sini
+}
+
+docs = []
+for ext, loader_class in loaders.items():
+    # Mencari file dengan ekstensi tertentu
+    loader = DirectoryLoader(
+        path="./data", 
+        glob=f"**/*{ext}", 
+        loader_cls=loader_class,
+        show_progress=True
+    )
+    docs.extend(loader.load())
+
+if not docs:
+    print("⚠️  Tidak ada file yang ditemukan di folder 'data'.")
+    sys.exit()
+
+print(f"✅ Berhasil memuat {len(docs)} dokumen.")
+
+# ==========================================
+# PROSES KE VECTOR STORE
+# ==========================================
+print("🗂️  Memproses teks menjadi vektor (Membangun Database)...")
+text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+splits = text_splitter.split_documents(docs)
+
+vectorstore = Chroma.from_documents(documents=splits, embedding=embeddings)
+retriever = vectorstore.as_retriever()
+
+# ==========================================
+# PROMPT & LCEL CHAIN
+# ==========================================
+system_template = (
+    "Kamu adalah asisten ahli dokumen. Jawablah pertanyaan berdasarkan konteks. "
+    "Jika jawaban berasal dari tabel atau data CSV/Excel, sajikan dengan rapi. "
+    "Sebutkan nama file sumbernya jika relevan.\n\n"
+    "Konteks: {context}"
+)
+
+prompt = ChatPromptTemplate.from_messages([
+    ("system", system_template),
+    ("human", "{input}"),
+])
+
+def format_docs(docs):
+    context_text = ""
+    for doc in docs:
+        source = os.path.basename(doc.metadata.get('source', 'unknown'))
+        context_text += f"\n[FILE: {source}]\n{doc.page_content}\n"
+    return context_text
+
+rag_chain = (
+    {"context": retriever | format_docs, "input": RunnablePassthrough()}
+    | prompt
+    | llm
+    | StrOutputParser()
+)
+
+# ==========================================
+# LOOP CHAT
+# ==========================================
+print("\n🤖 Agent Multi-Dokumen Siap!")
+print("Sekarang kamu bisa tanya tentang data di CSV, tabel Excel, atau isi PDF.")
+
+while True:
+    user_input = input("\n🗣️  Kamu: ")
+    if user_input.lower() in ['exit', 'quit', 'keluar']: break
+    if not user_input.strip(): continue
+
+    print("🤖 Agent sedang menganalisa data...")
+    response = rag_chain.invoke(user_input)
+    print(f"\n🤖 Agent: {response}")
+    print("-" * 60)
